@@ -232,7 +232,7 @@ RELAY_HOSTS = {
 # old references fail loudly instead of silently reappearing.
 TRANSLATE_INJECT = ""
 
-PROXY_VERSION = "3.19"
+PROXY_VERSION = "3.20"
 # v3.12: PROXY_BASE is now the FALLBACK public base only. The live
 # base is derived per request from the Host header (_own_base), so
 # the same code serves correct self-URLs on Render AND Railway
@@ -558,38 +558,57 @@ def _inject_lite_player(body):
     return (text + tag).encode("utf-8")
 
 
+_SWITCH_PILL_JS = r"""(function(){var L=__LINKS_JSON__;var ID="__xfSwitch";
+function ps(){return "display:inline-block;background:rgba(15,15,15,.88);color:#fff;font:600 11px/1.4 -apple-system,system-ui,sans-serif;padding:3px 8px;border-radius:10px;text-decoration:none;border:1px solid #7e1fe0;white-space:nowrap;pointer-events:auto;";}
+function build(){var w=document.createElement("span");w.id=ID;w.style.cssText="display:inline-flex;flex-direction:column;gap:4px;align-items:flex-start;margin-left:8px;vertical-align:middle;align-self:center;flex:none;pointer-events:auto;";for(var i=0;i<L.length;i++){var a=document.createElement("a");a.href=L[i][1];a.textContent=L[i][0];a.style.cssText=ps();w.appendChild(a);}return w;}
+function logoEl(){var hs=document.querySelectorAll("header");for(var i=0;i<hs.length;i++){var h=hs[i];var a=h.querySelector('a[href="/"]');if(a)return a;var lg=h.querySelector('[class*="logo" i],img[alt*="logo" i],img[alt*="xfree" i],img[alt*="redgif" i]');if(lg)return lg.closest("a,button")||lg;var b=h.querySelector("button");if(b)return b;}var c=document.querySelector('[class*="header" i],[class*="navbar" i],[class*="topbar" i],[role="banner"]');if(c){var a2=c.querySelector('a[href="/"]');if(a2)return a2;var lg2=c.querySelector('[class*="logo" i],img[alt*="logo" i]');if(lg2)return lg2.closest("a,button")||lg2;}return null;}
+function place(){if(document.getElementById(ID))return true;var logo=logoEl();if(!logo||!logo.parentNode)return false;logo.parentNode.insertBefore(build(),logo.nextSibling);return true;}
+function fallback(){if(document.getElementById(ID))return;var w=build();w.style.cssText="position:fixed;left:6px;top:6px;z-index:2147483647;display:flex;flex-direction:column;gap:6px;";document.body.appendChild(w);}
+var tries=0;var iv=setInterval(function(){if(place()){clearInterval(iv);return;}if(++tries>=40){clearInterval(iv);fallback();}},500);
+var lastTry=0;var mo=new MutationObserver(function(){if(document.getElementById(ID))return;var n=Date.now();if(n-lastTry<1000)return;lastTry=n;place();});
+if(document.documentElement)mo.observe(document.documentElement,{childList:true,subtree:true});
+place();})();"""
+
+
 def _inject_switch_pill(body, site):
-    """v3.17: site-switch pill (NO app install needed — the pill is
-    injected by the proxy into the HTML the already-installed v3.17
-    app serves). v3.18: THREE sites now, so each page carries TWO
-    small pills linking to the OTHER two sites (stacked top-left).
-    site "xfree" -> «تیک‌پورن» (/tik/) + «ردگیفز» (/red/);
-    site "tik" -> «ایکس‌فری» (/) + «ردگیفز» (/red/);
-    site "red" -> «ایکس‌فری» (/) + «تیک‌پورن» (/tik/).
-    Small fixed pills, top-left, very high z-index; plain <a> so
-    they navigate like any link and never intercept the site's own
-    taps elsewhere. Inserted before </body> (or appended if the
-    page has none)."""
+    """v3.20: site-switch pills sit NEXT TO THE SITE'S NAME/logo in the
+    header (user decision 2026-11-28 — supersedes the v3.17 floating
+    fixed top-left pills). The old floating pills had a second bug
+    too: the style string ended with
+    `box-shadow:0 1px 6px rgba(0,0,0,.5)` and the format appended
+    `top:%dpx` with NO `;` separator, so `top` was swallowed into
+    the invalid box-shadow value and never set — a position:fixed
+    element with no top falls to its static position (bottom of the
+    page). A live browser check confirmed the links existed in the
+    DOM at the end of the link list but were invisible at the top.
+    Both bugs are gone here: pills are placed by a small script
+    right after the logo element in the header, re-inserted if the
+    SPA re-renders the header (throttled MutationObserver + 500 ms
+    interval for 20 s); a correctly-styled fixed fallback shows
+    only if no logo is ever found. site "xfree" ->
+    «تیک‌پورن» (/tik/) + «ردگیفز» (/red/); site "tik" ->
+    «ایکس‌فری» (/) + «ردگیفز» (/red/); site "red" ->
+    «ایکس‌فری» (/) + «تیک‌پورن» (/tik/). Plain <a> links, small
+    dark pills, white text, purple #7e1fe0 border, stacked in a
+    narrow column so they fit next to the logo on a phone screen.
+    Injected before </body> (or appended)."""
     others = {"xfree": (("تیک‌پورن", "/tik/"), ("ردگیفز", "/red/")),
               "tik": (("ایکس‌فری", "/"), ("ردگیفز", "/red/")),
               "red": (("ایکس‌فری", "/"), ("تیک‌پورن", "/tik/"))}
     links = others.get(site, others["xfree"])
-    style = ('position:fixed;left:6px;z-index:2147483647;'
-             'background:rgba(15,15,15,.88);color:#fff;'
-             'font:600 12px/1.5 -apple-system,system-ui,sans-serif;'
-             'padding:5px 11px;border-radius:15px;text-decoration:none;'
-             'border:1px solid #7e1fe0;box-shadow:0 1px 6px rgba(0,0,0,.5)')
-    pills = "".join(
-        '<a href="%s" style="%stop:%dpx">%s</a>' % (href, style, top, label)
-        for (label, href), top in zip(links, (6, 38)))
+    tag = ("<script>"
+           + _SWITCH_PILL_JS.replace(
+               "__LINKS_JSON__",
+               json.dumps(links, ensure_ascii=False))
+           + "</script>")
     try:
         text = body.decode("utf-8")
     except Exception:
         return body
     idx = text.lower().rfind("</body>")
     if idx >= 0:
-        return (text[:idx] + pills + text[idx:]).encode("utf-8")
-    return (text + pills).encode("utf-8")
+        return (text[:idx] + tag + text[idx:]).encode("utf-8")
+    return (text + tag).encode("utf-8")
 
 
 def looks_like_page(body):
