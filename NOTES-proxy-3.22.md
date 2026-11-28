@@ -83,16 +83,19 @@ at ~1 MB/s).
   `https://media.redgifs.com/...`, `thumbnail` Railway /g/;
   2nd fetch `X-Proxy-Cache: HIT`. /tik/ 200, version 3.22, pill present.
 
-## Live verification (Railway, after deploy — commit TBD, 3.22 live)
+## Live verification (Railway, after deploy — commit 00da2c14, 3.22 live)
 - (a) `X-Proxy-Version: 3.22`, /health 200.
 - (b) 789 chunk: 0 × `127.0.0.1`, video builder uses the Railway
   base; 912 chunk: 0 × `127.0.0.1`; red common chunk: baseURL is
   the Railway host, 0 × `127.0.0.1`.
-- (c) Feed via proxy: raw sd/hd/poster in JSON; 2nd fetch HIT.
-  `/tikm/api/video?url=<raw sd>` Range 206.
-- (d) /tik/ and /red/ 200, feed API returns real gifs, xfree /
-  200 with pills, video Range 206, `/dub/gemini-status`
-  `configured:true`.
+- (c) Feed via proxy: 200, 100 gifs, 0.93 s, raw sd/hd/poster in
+  JSON, thumbnail Railway /g/; 2nd fetch `X-Proxy-Cache: HIT`
+  (0.73 s). `/tikm/api/video?url=<raw sd>` Range 206, 1 MB in 1.40 s.
+- (d) /tik/ 200, /red/ 200, xfree / 200 with both pills, xfree
+  video Range 206, `/dub/gemini-status` `configured:true`.
+- Warmup-cycle re-check (~135 s after deploy, a full warmup
+  cycle ran): 789: 0, 912: 0, red common: 0 × `127.0.0.1` —
+  the poison does NOT return.
 
 ## Phone-only (not provable from VM)
 Whether the tik-porn/redgifs feeds actually RENDER in the app's
