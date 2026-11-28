@@ -57,8 +57,21 @@ is `{"token": "<JWT ~900 chars>", "addr", "agent", "session",
 - Auth endpoint 200 (cache HIT); /red/ 200, /tik/ 200,
   X-Proxy-Version: 3.25; 0 token-value occurrences in the proxy log.
 
-## Live verification (Railway, after deploy — commit d7564e38, 3.25 live)
-- (to be filled after deploy)
+## Live verification (Railway, after deploy — code commit d7564e38, notes 8f8178ed, 3.25 live on first check)
+- `X-Proxy-Version: 3.25`, `/health` 200.
+- **Modules NO auth -> 200, 2,710 B, 0.73 s** (was 401) with real
+  `modules` data; 2nd no-auth call 200 in 0.58 s; 3rd 200 in 0.86 s
+  (cached-token path). **The race is fixed: the wasted ~0.6-0.9 s
+  round trip per red load is gone.**
+- Modules with a BOGUS Authorization -> 401 in 0.56 s (client token
+  passed through, NOT overwritten — proved live).
+- Auth endpoint 200 in 0.50 s; feed search 200, 30,862 B, 0.83 s.
+- /red/ 200 (0.57 s), /tik/ 200 (0.60 s), xfree / 200 (0.72 s) with
+  both pills (1 occurrence each); xfree video Range 206 (0.93 s);
+  `/dub/gemini-status` configured:true; /static/ with Referer /red/
+  -> 200 (0.61 s).
+- Tik feed 200, 100 gifs: sd/hd/poster still RAW media.redgifs.com
+  URLs, thumbnail via /g/ (3.22 rule preserved).
 
 ## Preserved (re-verified live)
 - Feed JSON sd/hd/poster stay RAW media.redgifs.com URLs.
