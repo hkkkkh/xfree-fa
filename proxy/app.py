@@ -232,13 +232,46 @@ RELAY_HOSTS = {
 # old references fail loudly instead of silently reappearing.
 TRANSLATE_INJECT = ""
 
-PROXY_VERSION = "3.21"
+PROXY_VERSION = "3.22"
 # v3.12: PROXY_BASE is now the FALLBACK public base only. The live
 # base is derived per request from the Host header (_own_base), so
 # the same code serves correct self-URLs on Render AND Railway
 # without any hardcoded host. PROXY_BASE is used only when the
 # Host header is missing or unusable.
 PROXY_BASE = "https://xfree-fa-proxy.onrender.com"
+
+
+def _is_loopback_or_private(host):
+    """True when a hostname is loopback or RFC1918-private (never a
+    public client origin). Used so an internal fetch can never
+    poison rewritten pages with a loopback base (see _own_base)."""
+    h = (host or "").lower()
+    if h in ("localhost", "::1", "[::1]") or h.startswith("127."):
+        return True
+    parts = h.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        a, b = int(parts[0]), int(parts[1])
+        if a == 10 or (a == 172 and 16 <= b <= 31) \
+                or (a == 192 and b == 168):
+            return True
+    return False
+
+
+def _public_base():
+    """This proxy's PUBLIC base URL for absolute-URL rewrites,
+    from the environment first: Railway sets RAILWAY_PUBLIC_DOMAIN
+    and Render sets RENDER_EXTERNAL_HOSTNAME automatically.
+    Falls back to the live Railway host, then the legacy
+    PROXY_BASE. Never returns a loopback/private host."""
+    for _var in ("RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_HOSTNAME"):
+        _host = (os.environ.get(_var) or "").strip()
+        if _host and re.fullmatch(r"[A-Za-z0-9.-]+", _host) \
+                and "." in _host and not _is_loopback_or_private(_host):
+            return "https://" + _host
+    # Last resort: the live Railway public host (the service's
+    # stable public URL; the env vars above are authoritative
+    # when present), then the legacy PROXY_BASE.
+    return "https://xfree-fa-proxy-production.up.railway.app"
 
 # v3.2: every spelling of the two OAuth callback URLs that can
 # appear in served HTML/JS/JSON, with a placeholder each.
@@ -539,6 +572,36 @@ def fetch_stream(url, headers, timeout=30):
     stream — pooling would block the slot for the whole playback)."""
     req = urllib.request.Request(url, headers=headers)
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+# v3.22: media.tik-porn.com's /api/video and /api/img proxies only
+# accept RAW media.redgifs.com URLs (allowlist) — they 403 any
+# proxy-rewritten /g/ URL (proved live 2026-11-28: raw sd mp4 ->
+# 206 in ~2 s, rewritten /g/ sd -> 403 + connection stall;
+# raw poster -> 200 in 1.3 s, rewritten poster -> 403). The
+# tik-porn page feeds urls.sd/hd into C() (which builds
+# /tikm/api/video?url=...) and urls.poster into
+# /tik/api/img?url=..., so those three fields must stay raw in
+# the /api/proxy JSON. thumbnail/silent/html stay /g/ (used
+# directly as src/href and load fine through the relay).
+_TIK_MEDIA_RESTORE = re.compile(
+    r'"(sd|hd|poster)":"https://[^"/]+/g/media\.redgifs\.com/')
+
+
+def _restore_tik_media_urls(body):
+    """Restore raw media.redgifs.com URLs for the sd/hd/poster
+    fields of a tik-porn /api/proxy JSON response (see above).
+    Plain-JSON form only — the feed JSON carries plain URLs."""
+    if not body:
+        return body
+    try:
+        text = body.decode("utf-8")
+    except Exception:
+        return body
+    text = _TIK_MEDIA_RESTORE.sub(
+        lambda m: '"%s":"https://media.redgifs.com/' % m.group(1),
+        text)
+    return text.encode("utf-8")
 
 
 def _rewrite_site_relative(body, ctype, prefix, roots):
@@ -1271,15 +1334,28 @@ class Handler(BaseHTTPRequestHandler):
         header of the request being served — so the same code
         serves correct self-URLs on Render, Railway, or a local
         dev instance without a hardcoded host. Falls back to
-        PROXY_BASE when the Host header is missing or unusable
+        _public_base() when the Host header is missing or unusable
         (validated: plain hostname characters + a dot, so a
         hostile Host header can never inject a scheme, path, or
-        query into rewritten pages)."""
+        query into rewritten pages).
+        v3.22: a loopback/private Host NEVER becomes the rewrite
+        base. The self-warmup loop fetches via
+        http://127.0.0.1:<port>, so its Host was 127.0.0.1 — the
+        old code rewrote absolute URLs to https://127.0.0.1 and
+        CACHED them (86400 s for hashed chunks, host-independent
+        keys), so every phone got JS pointing video/API/thumbnail
+        URLs at itself: tik-porn's video builder became
+        https://127.0.0.1/tikm/api/video?url=... (video never
+        loads, feed spinner forever), niche thumbnails became
+        https://127.0.0.1/g/userpic/... and redgifs' axios
+        baseURL became https://127.0.0.1/redapi/ (every redgifs
+        API call dead). Proved live 2026-11-28. Loopback/private
+        hosts now fall back to the public base instead."""
         host = (self.headers.get("Host") or "").strip().split(":")[0]
         if host and re.fullmatch(r"[A-Za-z0-9.-]+", host) \
-                and "." in host:
+                and "." in host and not _is_loopback_or_private(host):
             return "https://" + host
-        return PROXY_BASE
+        return _public_base()
 
     def _rewrite_body(self, body, ctype):
         """Rewrite absolute site URLs in text bodies so subresources
@@ -1640,7 +1716,11 @@ class Handler(BaseHTTPRequestHandler):
         if content_type:
             headers["Content-Type"] = content_type
         # Cache: _next chunks (hashed, immutable) 86400s; the /tik/
-        # shell 300s; everything else uncached (feed/API is dynamic).
+        # shell 300s; feed (/api/proxy) 60s anonymous — upstream
+        # feed latency varies 0.9-5.0 s, so a 60 s cache makes
+        # repeat loads and site switches instant. The query IS the
+        # identity (niche/count), so it joins the key. Everything
+        # else uncached (feed/API is dynamic).
         cache_key = None
         cache_ttl = 0
         if method == "GET" and not cookies:
@@ -1653,8 +1733,15 @@ class Handler(BaseHTTPRequestHandler):
                 # so a 120s TTL expires right at the next warmup
                 # (same mid-cycle expiry bug v3.16 fixed for xfree).
                 cache_ttl = 300
+            elif rest.startswith("/api/proxy"):
+                # v3.22: 60 s anonymous feed cache (see above).
+                cache_ttl = 60
             if cache_ttl > 0:
-                cache_key = (method, path, _cls)
+                if rest.startswith("/api/proxy"):
+                    cache_key = (method,
+                                 path + "?" + (parsed.query or ""), _cls)
+                else:
+                    cache_key = (method, path, _cls)
                 hit = _cache_get(cache_key)
                 if hit is not None:
                     _status, _hdrs, _body, _at, _ttl = hit
@@ -1675,6 +1762,11 @@ class Handler(BaseHTTPRequestHandler):
         # this the chunks 404 at the proxy root, hydration never
         # runs, and the homepage stays on its loading screen.
         body = _rewrite_site_relative(body, ctype, "/tik", _TIK_ROOTS)
+        # v3.22: restore raw media.redgifs.com URLs for the sd/hd/
+        # poster fields of /api/* JSON (see _restore_tik_media_urls
+        # — the media host 403s proxy-rewritten /g/ URLs).
+        if rest.startswith("/api/") and "json" in ctype:
+            body = _restore_tik_media_urls(body)
         if method == "GET" and status == 200 \
                 and ctype.startswith("text/html"):
             if not looks_like_page(body):
