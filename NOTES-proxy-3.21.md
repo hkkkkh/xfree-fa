@@ -74,16 +74,27 @@ against the proxy ORIGIN root, where they 404:
   xfree.com is 403 Cloudflare from the VM; live Railway is the
   real test; the xfree path was not touched).
 
-## Live verification (Railway, after deploy — fill in)
-- (a) X-Proxy-Version: 3.21, /health 200.
-- (b) /tik/ 200.
-- (c) Feed API through the proxy returns real gifs within a few
-  seconds (report measured time + item count); served /tik/ HTML
-  + JS contain `/tik/_next/` + `/tik/api/proxy`, zero bare
-  `"/_next/` / `"/api/proxy`.
-- (d) xfree / 200 with pills, video Range 206,
+## Live verification (Railway, after deploy — commit 1437c0ed, 3.21 live)
+- (a) `X-Proxy-Version: 3.21`, /health 200.
+- (b) /tik/ 200, 39,395 B, TTFB 0.64 s: 0 bare `"/_next/`,
+  21 rewritten `"/tik/_next/`, pill present. Live 789 chunk:
+  0 bare `"/api/proxy` (4 rewritten), 0 bare `"/_next/`.
+- (c) Feed API through the proxy, 5 niches in PARALLEL exactly
+  as the page does: all 200, 29-30 gifs each, 1.28-1.55 s total,
+  no `_ratelimited`. /tik/cam/live1.webp 200 (1.2 MB),
+  /tik/live-badge.webp 200.
+- (d) xfree / 200 with both pills, video Range 206 (TTFB 0.84 s),
   /dub/gemini-status configured:true.
-- (e) /red/ shell: `/red/static/` refs, zero bare `"/static/`;
-  /redapi feed works.
+- (e) /red/ 200: 0 bare `"/static/`, 52 rewritten `"/red/static/`,
+  pill present. /redapi/v2/auth/temporary GET 200 + token (0.81 s);
+  feed search with the token 200, 9 gifs, 3.25 s. (An initial
+  POST to the auth endpoint returned 404 — my own test error,
+  the endpoint is GET, as the SPA uses.)
+- Deploy note: the first push-files attempt was killed by a
+  service restart mid-run (head stayed 5513be85, record
+  untouched); /tmp was wiped, manifest recreated, push retried
+  and confirmed (commit 1437c0ed, approval granted). Sync record
+  updated (40 entries).
 - Phone-only (not provable from VM): the feed actually renders
-  in the app's WebView and on tik-porn/redgifs pages.
+  in the app's WebView and on tik-porn/redgifs pages — needs a
+  device-browser re-check or the user's phone test.
