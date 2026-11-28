@@ -232,7 +232,7 @@ RELAY_HOSTS = {
 # old references fail loudly instead of silently reappearing.
 TRANSLATE_INJECT = ""
 
-PROXY_VERSION = "3.20"
+PROXY_VERSION = "3.21"
 # v3.12: PROXY_BASE is now the FALLBACK public base only. The live
 # base is derived per request from the Host header (_own_base), so
 # the same code serves correct self-URLs on Render AND Railway
@@ -539,6 +539,62 @@ def fetch_stream(url, headers, timeout=30):
     stream — pooling would block the slot for the whole playback)."""
     req = urllib.request.Request(url, headers=headers)
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _rewrite_site_relative(body, ctype, prefix, roots):
+    """v3.21: re-root a proxied sub-site's ROOT-relative URLs under
+    its proxy prefix. tik-porn and redgifs are served under /tik/
+    and /red/, but their HTML/JS reference subresources with
+    root-relative paths ("/_next/...", "/api/proxy?...",
+    "/static/..."). A browser resolves those against the proxy
+    ORIGIN root, where they 404 — xfree's /api has no /proxy
+    route, and there is no /_next or /static at the root — so the
+    tik feed fetch got {"message":"Not Found"}, the JS chunks
+    404'd, hydration never ran, and the homepage stayed on its
+    SSR loading screen forever (proved live 2026-11-28: root
+    /api/proxy -> 404, root /_next chunk -> 404, while
+    /tik/api/proxy returned 30 real gifs in ~0.9 s). Redgifs had
+    the same bug: its shell loads /static/index-*.js, which 404s
+    at the root, so the React app never mounted.
+    Only the listed roots are rewritten. Bare "/" and /niche/...,
+    /categories links are left alone on purpose: the SPA routers
+    handle them client-side, and rewriting them would break route
+    matching. Text bodies only; binary passes through. Handles
+    double/single-quoted, paren (CSS url()/JS), backslash-escaped
+    (\\/ in RSC/JSON) and \\u002F-escaped forms. A path already
+    under the prefix is never double-prefixed: every pattern
+    starts at a quote/paren/escape boundary, and the replacement
+    puts the prefix between that boundary and the root."""
+    if not body or not ctype:
+        return body
+    low = ctype.lower()
+    if not (low.startswith("text/") or "javascript" in low
+            or "json" in low or "xml" in low or "mpegurl" in low):
+        return body
+    try:
+        text = body.decode("utf-8")
+    except Exception:
+        return body
+    for root in roots:
+        new = prefix + root
+        for lead in ('"', "'", "("):
+            text = text.replace(lead + root, lead + new)
+        esc = lambda s: s.replace("/", "\\/")
+        text = text.replace(esc(root), esc(new))
+        uni = lambda s: s.replace("/", "\\u002F")
+        text = text.replace(uni(root), uni(new))
+    return text.encode("utf-8")
+
+
+_TIK_ROOTS = ("/_next/", "/api/proxy", "/api/img",
+              "/api/candy-video", "/cam/live", "/live-badge.webp",
+              "/android-chrome-192x192.png",
+              "/android-chrome-512x512.png", "/apple-touch-icon.png",
+              "/favicon-16x16.png", "/favicon-32x32.png",
+              "/favicon.ico")
+_RED_ROOTS = ("/static/", "/apple-touch-icon.png",
+              "/favicon-16x16.png", "/favicon-32x32.png",
+              "/safari-pinned-tab.svg", "/site.webmanifest")
 
 
 def _inject_lite_player(body):
@@ -1614,6 +1670,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         ctype = _header_get(resp_headers, "Content-Type") or ""
         body = self._rewrite_body(body, ctype)
+        # v3.21: re-root the site's root-relative URLs under /tik
+        # (/_next chunks, /api/proxy feed, /cam, icons) — without
+        # this the chunks 404 at the proxy root, hydration never
+        # runs, and the homepage stays on its loading screen.
+        body = _rewrite_site_relative(body, ctype, "/tik", _TIK_ROOTS)
         if method == "GET" and status == 200 \
                 and ctype.startswith("text/html"):
             if not looks_like_page(body):
@@ -1729,6 +1790,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         ctype = _header_get(resp_headers, "Content-Type") or ""
         body = self._rewrite_body(body, ctype)
+        # v3.21: re-root the shell's root-relative URLs under /red
+        # (/static chunks, icons, manifest) — without this the
+        # /static/index-*.js bundle 404s at the proxy root and the
+        # React app never mounts (blank shell).
+        body = _rewrite_site_relative(body, ctype, "/red", _RED_ROOTS)
         if method == "GET" and status == 200 \
                 and ctype.startswith("text/html"):
             if not looks_like_page(body):
