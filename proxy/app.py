@@ -234,7 +234,7 @@ RELAY_HOSTS = {
 # old references fail loudly instead of silently reappearing.
 TRANSLATE_INJECT = ""
 
-PROXY_VERSION = "3.24"
+PROXY_VERSION = "3.25"
 # v3.12: PROXY_BASE is now the FALLBACK public base only. The live
 # base is derived per request from the Host header (_own_base), so
 # the same code serves correct self-URLs on Render AND Railway
@@ -566,6 +566,65 @@ def _cache_put(key, status, headers, body, ttl):
         if len(_RP_CACHE) > 200:  # bound memory on a 512 MB instance
             _RP_CACHE.clear()
         _RP_CACHE[key] = (status, headers, body, time.time(), ttl)
+
+
+# v3.25: redgifs temp-token attach for /redapi/ calls that arrive
+# without Authorization. The SPA calls /v2/feeds/modules before its
+# own auth completes and gets 401 (one wasted ~0.6-0.9 s round trip
+# per red load). The temp token is anonymous and IP-bound to this
+# proxy's egress IP, and the SPA would hold an equivalent token a
+# moment later — attaching the proxy's cached token is safe. The
+# token VALUE is never logged anywhere.
+_RED_TOKEN_LOCK = threading.Lock()
+
+
+def _red_temp_token():
+    """Return the cached redgifs temp token (the `token` field of
+    /v2/auth/temporary), fetching one first if none is cached.
+    Returns None on any failure — the caller then passes the request
+    through bare, exactly as before."""
+    for cls in ("m", "d"):
+        hit = _cache_get(("GET", "/redapi/v2/auth/temporary", cls))
+        if hit is not None and hit[0] == 200:
+            try:
+                tok = json.loads(hit[2]).get("token")
+            except Exception:
+                tok = None
+            if tok:
+                return tok
+    # Nothing cached: fetch one, single-flight via lock (re-check
+    # inside the lock — another thread may have fetched it meanwhile).
+    with _RED_TOKEN_LOCK:
+        for cls in ("m", "d"):
+            hit = _cache_get(("GET", "/redapi/v2/auth/temporary", cls))
+            if hit is not None and hit[0] == 200:
+                try:
+                    tok = json.loads(hit[2]).get("token")
+                except Exception:
+                    tok = None
+                if tok:
+                    return tok
+        try:
+            status, resp_headers, body = pool_request(
+                "api.redgifs.com", "GET", "/v2/auth/temporary",
+                {"User-Agent": MOBILE_UA,
+                 "Referer": "https://www.redgifs.com/",
+                 "Origin": "https://www.redgifs.com"},
+                timeout=15)
+        except Exception:
+            return None
+        if status != 200:
+            return None
+        try:
+            tok = json.loads(body).get("token")
+        except Exception:
+            return None
+        if not tok:
+            return None
+        for cls in ("m", "d"):
+            _cache_put(("GET", "/redapi/v2/auth/temporary", cls),
+                       status, resp_headers, body, 3600)
+        return tok
 
 
 # v3.24: RAM cache for small public images served by
@@ -2219,6 +2278,17 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization")
         if auth:
             headers["Authorization"] = auth
+        elif host == "api.redgifs.com" \
+                and rest != "/v2/auth/temporary":
+            # v3.25: the SPA calls some endpoints (e.g.
+            # /v2/feeds/modules) before its own auth completes, so
+            # they arrive with no Authorization and 401. Attach the
+            # proxy's cached anonymous temp token so the call
+            # succeeds on the first try. A client-supplied token is
+            # NEVER overwritten (checked above).
+            _tok = _red_temp_token()
+            if _tok:
+                headers["Authorization"] = "Bearer " + _tok
         # v3.24: forward the SPA's session id (getForYou /
         # getTrendingFeed / niches send X-Session-Id; the proxy
         # dropped it, so any endpoint requiring it failed).
