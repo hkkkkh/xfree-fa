@@ -65,14 +65,27 @@ including CSS-imported assets (Referer = the CSS file under /red/static/).
 - Pill wrapper `position:relative;z-index:2147483647` present in the
   served /red/ shell.
 
-## Live verification (Railway, after deploy — commit TBD, 3.23 live)
+## Live verification (Railway, after deploy — commit 747720b0, 3.23 live)
 - (a) `X-Proxy-Version: 3.23`, /health 200.
 - (b) Real-browser (Playwright headless Chromium, mobile UA) load of
-  /red/: #root renders (header + feed visible), 0 × 404 for /static/*.
-- (c) /redapi/v2/auth/temporary 200 + token, feed search 200.
+  /red/: **#root renders within 5 s** — rootLen 85,881 (was 0 for 30 s
+  before the fix), 46 links, 27 images, 1 video; header + logo + "For
+  You"/"Trending" feed with real gifs visible; **0 failed requests,
+  0 slow requests**. Only console errors: CookieYes URL-mismatch
+  (expected — banner won't show; pre-existing) and the Partytown
+  service-worker 404 (`/~partytown/partytown-sw.js`, GTM worker never
+  registers; harmless, pre-existing).
+- (c) /redapi/v2/auth/temporary 200 + token (0.58 s), feed search 200
+  (30 KB, real gifs; one run took 6.6 s — slow but working).
 - (d) /tik/ 200, xfree / 200 with both pills, xfree video Range 206,
   `/dub/gemini-status` configured:true.
-- (e) Redgifs media: mp4 Range 206 via /g/, .m3u8 200, .m4s Range 206.
+- (e) Redgifs media: mp4 Range 206 via /g/ (1.0 s); sd.m3u8 for a real
+  feed gif 200 (1,019 B, 0.65 s) with segment URLs rewritten to /g/;
+  .m4s segment fetch 200 with bytes (Range form returned 200, not 206
+  — pre-existing /g/ relay behaviour, playback still gets the bytes;
+  not chased in 3.23).
+- (f) /static/common-DD3Zzbnh.js with Referer /red/ → 200 live;
+  pill wrapper z-index present in the served /red/ shell.
 
 ## Test-environment notes (for the next builder)
 - The system Chromium (/opt/meta-chromium/chrome) refuses to start
