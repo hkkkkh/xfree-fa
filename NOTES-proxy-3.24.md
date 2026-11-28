@@ -101,7 +101,42 @@ What dominates a switch + first play on a 660 KB/s line:
   /tik/ 200, /red/ 200, X-Proxy-Version 3.24; lite-status ffmpeg
   true. (Local `/` 502 is a VM-egress artifact: xfree.com returns
   403 Cloudflare from this VM; live Railway serves / 200.)
-- Live (Railway, after deploy): _TO BE FILLED after push_.
+- Live (Railway, after deploy — commit 13e43045, 3.24 live):
+  X-Proxy-Version 3.24; /g/ poster 1st MISS + Cache-Control, 2nd HIT;
+  red auth 1st MISS, 2nd HIT, same token; /red/ 200, /tik/ 200, xfree /
+  200 with pills, video Range 206, gemini-status configured:true;
+  /static/ Referer routing 200 (3.23 preserved); lite-status showed
+  the warmup already transcoded 2 jobs to "done" (~3.4-3.8 MB each);
+  lite master for a warmed video 200 in 0.58 s (was 4.65 s cold).
+- Live (Railway, relay amendments — commit cbfc80b2, still 3.24):
+  hls.js config present in served xfree page (startLevel:0 found);
+  WebP live: 1st jpeg 39 KB MISS -> 2nd image/webp 17,608 B + ETag,
+  HIT; clip pre-warm live: top feed clip Range served from disk,
+  X-Clip-Cache: HIT, Content-Range bytes 0-1048575/1362610; red auth
+  MISS -> HIT; red /v2/feeds/modules WITH X-Session-Id -> 200 in
+  0.54 s (was 401 without it — see follow-up below); regression:
+  / /tik/ /red/ 200, red static Referer 200, gemini configured:true.
+- TTFF re-run post-deploy (same harness, throttled): tik cold 5.2 s
+  (was 5.9), warm 3.7 s (was 4.7); red cold 7.4 s (was 6.7 — single
+  run, upstream variance dominates), warm 4.5 s (was 6.1). Targets
+  (warm <1.5 s, cold <3 s) still NOT met: a switch's first video MB
+  alone needs ~1.5 s of transfer on a 660 KB/s line plus ~1 s of
+  sequential round trips. The relay items cut ~1-1.6 s off warm
+  switches; the remaining floor is the line itself.
+
+## Follow-up (found in verification, NOT implemented)
+- Red /v2/feeds/modules still 401s in the real browser run even
+  after the X-Session-Id forward. Proved by isolation: token only
+  (no session id) -> 200; session id only -> 401; neither -> 401.
+  So the browser's 401 is a missing-Authorization race (the SPA
+  calls modules before auth completes), NOT a missing session id.
+  Possible proxy-side fix: attach the cached temp token to /redapi/
+  calls that arrive without Authorization (the token is anonymous,
+  IP-bound, shared — the SPA would hold an equivalent one a moment
+  later). NOT done: it changes auth behaviour and was not in the
+  relay brief; needs an explicit decision. Cost of the 401 today:
+  one wasted ~0.6-0.9 s round trip per red load; the SPA recovers
+  (feed renders, video plays).
 
 ## Notes
 - The .m4s full GET without Referer/Range 403s at media.redgifs.com;
