@@ -232,7 +232,7 @@ RELAY_HOSTS = {
 # old references fail loudly instead of silently reappearing.
 TRANSLATE_INJECT = ""
 
-PROXY_VERSION = "3.22"
+PROXY_VERSION = "3.23"
 # v3.12: PROXY_BASE is now the FALLBACK public base only. The live
 # base is derived per request from the Host header (_own_base), so
 # the same code serves correct self-URLs on Render AND Railway
@@ -679,7 +679,7 @@ def _inject_lite_player(body):
 
 _SWITCH_PILL_JS = r"""(function(){var L=__LINKS_JSON__;var ID="__xfSwitch";
 function ps(){return "display:inline-block;background:rgba(15,15,15,.88);color:#fff;font:600 11px/1.4 -apple-system,system-ui,sans-serif;padding:3px 8px;border-radius:10px;text-decoration:none;border:1px solid #7e1fe0;white-space:nowrap;pointer-events:auto;";}
-function build(){var w=document.createElement("span");w.id=ID;w.style.cssText="display:inline-flex;flex-direction:column;gap:4px;align-items:flex-start;margin-left:8px;vertical-align:middle;align-self:center;flex:none;pointer-events:auto;";for(var i=0;i<L.length;i++){var a=document.createElement("a");a.href=L[i][1];a.textContent=L[i][0];a.style.cssText=ps();w.appendChild(a);}return w;}
+function build(){var w=document.createElement("span");w.id=ID;w.style.cssText="display:inline-flex;flex-direction:column;gap:4px;align-items:flex-start;margin-left:8px;vertical-align:middle;align-self:center;flex:none;pointer-events:auto;position:relative;z-index:2147483647;";for(var i=0;i<L.length;i++){var a=document.createElement("a");a.href=L[i][1];a.textContent=L[i][0];a.style.cssText=ps();w.appendChild(a);}return w;}
 function logoEl(){var hs=document.querySelectorAll("header");for(var i=0;i<hs.length;i++){var h=hs[i];var a=h.querySelector('a[href="/"]');if(a)return a;var lg=h.querySelector('[class*="logo" i],img[alt*="logo" i],img[alt*="xfree" i],img[alt*="redgif" i]');if(lg)return lg.closest("a,button")||lg;var b=h.querySelector("button");if(b)return b;}var c=document.querySelector('[class*="header" i],[class*="navbar" i],[class*="topbar" i],[role="banner"]');if(c){var a2=c.querySelector('a[href="/"]');if(a2)return a2;var lg2=c.querySelector('[class*="logo" i],img[alt*="logo" i]');if(lg2)return lg2.closest("a,button")||lg2;}return null;}
 function place(){if(document.getElementById(ID))return true;var logo=logoEl();if(!logo||!logo.parentNode)return false;logo.parentNode.insertBefore(build(),logo.nextSibling);return true;}
 function fallback(){if(document.getElementById(ID))return;var w=build();w.style.cssText="position:fixed;left:6px;top:6px;z-index:2147483647;display:flex;flex-direction:column;gap:6px;";document.body.appendChild(w);}
@@ -2148,6 +2148,24 @@ class Handler(BaseHTTPRequestHandler):
                 or parsed.path.startswith("/redapi/"):
             self.handle_red_proxy(parsed)
             return
+
+        # v3.23: redgifs' Vite build requests its chunks as bare
+        # "/static/<name>" at the proxy ROOT (the __vite__mapDeps
+        # array lists "static/<name>" and the preload resolves it
+        # against the site root, not /red/static/ — proved in a
+        # real browser 2026-11-28: 102 x 404 for /static/*.js/.css,
+        # every one with Referer /red/, while the same names return
+        # 200 at /red/static/; xfree.com has no such files, so the
+        # React app never mounts and /red/ stays black). Route root
+        # /static/* to redgifs ONLY when the request comes from a
+        # /red/ page (Referer) — xfree pages keep today's
+        # behaviour (they 404 at xfree.com as before).
+        if parsed.path.startswith("/static/"):
+            _ref = self.headers.get("Referer") or ""
+            if _ref.startswith(self._own_base() + "/red/"):
+                self.handle_red_proxy(
+                    parsed._replace(path="/red" + parsed.path))
+                return
 
         # v2.6: everything else is the real site, served from this
         # origin (/_nuxt/..., /api/..., /playlist, /search,
