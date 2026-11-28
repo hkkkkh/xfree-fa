@@ -232,7 +232,7 @@ RELAY_HOSTS = {
 # old references fail loudly instead of silently reappearing.
 TRANSLATE_INJECT = ""
 
-PROXY_VERSION = "3.23"
+PROXY_VERSION = "3.24"
 # v3.12: PROXY_BASE is now the FALLBACK public base only. The live
 # base is derived per request from the Host header (_own_base), so
 # the same code serves correct self-URLs on Render AND Railway
@@ -564,6 +564,41 @@ def _cache_put(key, status, headers, body, ttl):
         if len(_RP_CACHE) > 200:  # bound memory on a 512 MB instance
             _RP_CACHE.clear()
         _RP_CACHE[key] = (status, headers, body, time.time(), ttl)
+
+
+# v3.24: RAM cache for small public images served by
+# handle_host_relay (/g/ posters/thumbnails/avatars, /tikm/).
+# Separate from _RP_CACHE so image entries can never evict page
+# caches (the 200-entry clear-all rule). Key: (host, target path
+# + query). Only anonymous GETs, no Range, 200, image/*, <= 512 KB.
+_MEDIA_CACHE = {}  # key -> (status, ctype, body, at)
+_MEDIA_CACHE_LOCK = threading.Lock()
+_MEDIA_CACHE_TTL = 3600
+_MEDIA_CACHE_MAX_ENTRIES = 400
+_MEDIA_CACHE_MAX_BYTES = 40 * 1024 * 1024
+
+
+def _media_cache_get(key):
+    with _MEDIA_CACHE_LOCK:
+        hit = _MEDIA_CACHE.get(key)
+        if hit is not None and time.time() - hit[3] < _MEDIA_CACHE_TTL:
+            return hit[:3]
+        if hit is not None:
+            del _MEDIA_CACHE[key]
+    return None
+
+
+def _media_cache_put(key, status, ctype, body):
+    with _MEDIA_CACHE_LOCK:
+        total = sum(len(v[2]) for v in _MEDIA_CACHE.values())
+        if len(_MEDIA_CACHE) >= _MEDIA_CACHE_MAX_ENTRIES \
+                or total + len(body) > _MEDIA_CACHE_MAX_BYTES:
+            # evict oldest quarter by insertion time
+            old = sorted(_MEDIA_CACHE.items(),
+                         key=lambda kv: kv[1][3])
+            for k, _v in old[:max(1, len(old) // 4)]:
+                del _MEDIA_CACHE[k]
+        _MEDIA_CACHE[key] = (status, ctype, body, time.time())
 
 
 def fetch_stream(url, headers, timeout=30):
@@ -1070,6 +1105,30 @@ class Handler(BaseHTTPRequestHandler):
             # poster/avatar, so send neither header for these hosts.
             headers.pop("Origin", None)
             headers.pop("Referer", None)
+        # v3.24: server-side RAM cache for small public images
+        # (see _MEDIA_CACHE). The phone re-downloaded every poster
+        # on every switch; the client header below fixes repeats,
+        # and this cache saves the upstream fetch (~0.2-0.4 s each)
+        # when the phone cache is cold.
+        _media_key = None
+        if self.command == "GET" and not self.headers.get("Range") \
+                and not self.headers.get("Cookie"):
+            _media_key = (host, target)
+            _hit = _media_cache_get(_media_key)
+            if _hit is not None:
+                _st, _ct, _bd = _hit
+                self.send_response(_st)
+                if _ct:
+                    self.send_header("Content-Type", _ct)
+                self.send_header("Content-Length", str(len(_bd)))
+                self.send_header("Cache-Control",
+                                 "public, max-age=86400")
+                self.send_header("X-Proxy-Version", PROXY_VERSION)
+                self.send_header("X-Proxy-Cache", "HIT")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(_bd)
+                return
         try:
             status, resp_headers, body = pool_request(
                 host, self.command, target, headers,
@@ -1079,6 +1138,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         ctype = _header_get(resp_headers, "Content-Type")
         body = self._rewrite_body(body, ctype)
+        _is_img = bool(ctype) and ctype.split(";")[0].strip() \
+            .startswith("image/")
+        if _media_key is not None and status == 200 and _is_img \
+                and len(body) <= 512 * 1024:
+            _media_cache_put(_media_key, status, ctype, body)
         self.send_response(status)
         if ctype:
             self.send_header("Content-Type", ctype)
@@ -1088,6 +1152,14 @@ class Handler(BaseHTTPRequestHandler):
             value = _header_get(resp_headers, name)
             if value:
                 self.send_header(name, value)
+        if _is_img and not _header_get(resp_headers, "Cache-Control"):
+            # v3.24: posters/thumbnails are content-addressed and
+            # immutable — let the phone cache them across switches
+            # instead of re-downloading every poster on every
+            # switch (/g/ previously sent no Cache-Control at all).
+            self.send_header("Cache-Control", "public, max-age=86400")
+        if _media_key is not None:
+            self.send_header("X-Proxy-Cache", "MISS")
         loc = _header_get(resp_headers, "Location")
         if loc:
             self.send_header("Location", self._rewrite_location(loc))
@@ -1838,6 +1910,12 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization")
         if auth:
             headers["Authorization"] = auth
+        # v3.24: forward the SPA's session id (getForYou /
+        # getTrendingFeed / niches send X-Session-Id; the proxy
+        # dropped it, so any endpoint requiring it failed).
+        _sess = self.headers.get("X-Session-Id")
+        if _sess:
+            headers["X-Session-Id"] = _sess
         _own = self._own_base()
         referer = self.headers.get("Referer") or ""
         if referer.startswith(_own + "/redapi/"):
@@ -1865,6 +1943,12 @@ class Handler(BaseHTTPRequestHandler):
                 cache_ttl = 86400
             elif rest == "/":
                 cache_ttl = 300
+            elif rest == "/v2/auth/temporary":
+                # v3.24: anonymous temp tokens are valid ~24 h and
+                # IP-bound to this proxy's egress IP, so one cached
+                # token serves every switch for an hour (saves the
+                # ~0.7 s auth round trip per redgifs switch).
+                cache_ttl = 3600
             if cache_ttl > 0:
                 cache_key = (method, path, _cls)
                 hit = _cache_get(cache_key)
@@ -2383,11 +2467,28 @@ class Handler(BaseHTTPRequestHandler):
         host = parsed_t.hostname
         path = parsed_t.path + (("?" + parsed_t.query)
                                 if parsed_t.query else "")
-        try:
-            status, resp_headers, body = pool_request(
-                host, "GET", path, self.upstream_headers(), timeout=12)
-        except Exception as exc:
-            self.send_text(502, "upstream failed: %s" % exc)
+        # v3.24: one retry on transient upstream 5xx / pool errors
+        # (a thumb 502'd once live, then 200'd on repeat — the
+        # browser shows a broken image for that thumb otherwise).
+        status = None
+        resp_headers = []
+        body = b""
+        last_exc = None
+        for _attempt in range(2):
+            try:
+                status, resp_headers, body = pool_request(
+                    host, "GET", path, self.upstream_headers(),
+                    timeout=12)
+                last_exc = None
+            except Exception as exc:
+                last_exc = exc
+                status = None
+            if status is not None and status < 500:
+                break
+            if _attempt == 0:
+                time.sleep(0.3)
+        if status is None:
+            self.send_text(502, "upstream failed: %s" % last_exc)
             return
         self.send_response(status)
         ctype = _header_get(resp_headers, "Content-Type")
@@ -2457,6 +2558,24 @@ def _warmup_loop(port):
                         r.read()
                 except Exception:
                     pass
+        except Exception:
+            pass
+        # v3.24: warm the light transcode for the first videos in
+        # the anonymous feed. A deploy wipes the ephemeral /lite/
+        # disk cache, so the first play after a deploy waited
+        # ~4.7 s for the first segment (measured live). ensure_job
+        # is non-blocking; the worker transcodes in the background
+        # and the master is ready long before the user taps play.
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/api/rs/homepage" % port,
+                headers={"User-Agent": ua})
+            with opener.open(req, timeout=15) as r:
+                _feed = json.loads(r.read().decode("utf-8", "ignore"))
+            for _p in (_feed.get("body") or {}).get("posts", [])[:2]:
+                _n = (_p.get("media") or {}).get("name")
+                if _n and hls_mod.valid_name(_n):
+                    hls_mod.ensure_job(_n)
         except Exception:
             pass
         # v3.17: also warm the tik-porn homepage + its _next chunks
