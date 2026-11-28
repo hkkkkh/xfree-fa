@@ -466,7 +466,7 @@ function arm(v){
     return;
    }
    if(window.Hls&&Hls.isSupported()){
-    var h=new Hls({maxBufferLength:30,manifestLoadingMaxRetry:6,levelLoadingMaxRetry:6,fragLoadingMaxRetry:6});
+    var h=new Hls({startLevel:0,autoStartLoad:true,capLevelToPlayerSize:true,maxBufferLength:12,maxMaxBufferLength:20,manifestLoadingMaxRetry:6,levelLoadingMaxRetry:6,fragLoadingMaxRetry:6});
     v.__xfHls=h;
     h.loadSource(master);h.attachMedia(v);
     h.on(Hls.Events.MANIFEST_PARSED,function(){seekIf();playIfWas();});

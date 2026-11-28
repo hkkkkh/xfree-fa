@@ -169,10 +169,12 @@ has monthly hours/bandwidth limits — fine for personal use.
 """
 
 import gzip
+import hashlib
 import http.client
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -599,6 +601,205 @@ def _media_cache_put(key, status, ctype, body):
             for k, _v in old[:max(1, len(old) // 4)]:
                 del _MEDIA_CACHE[k]
         _MEDIA_CACHE[key] = (status, ctype, body, time.time())
+
+
+# v3.24 (relay round): disk byte-cache for tik-porn clips.
+# The player fetches the sd mp4 through /tikm/api/video?url=<raw>;
+# the first Range pays the upstream fetch (~0.5-1 s TTFB) before a
+# single byte flows. Pre-warming the top 3 feed clips into this
+# cache lets the first Range serve from proxy disk instantly.
+# Files are immutable per URL (content-addressed names). Cap 200 MB
+# total / 5 MB per file, LRU by mtime. Range-aware: a request is
+# served from disk only when the whole requested range is inside
+# the cached file; anything else falls through to upstream.
+CLIP_CACHE_DIR = os.environ.get("CLIP_CACHE_DIR", "/tmp/clip-cache")
+CLIP_CACHE_CAP = 200 * 1024 * 1024
+CLIP_CACHE_MAX_FILE = 5 * 1024 * 1024
+_CLIP_WARMING = set()
+_CLIP_WARMING_LOCK = threading.Lock()
+_SD_RE = re.compile(r'"sd":"(https://media\.redgifs\.com/[^"]+)"')
+
+
+def _clip_key(url):
+    return hashlib.sha1(url.encode("utf-8")).hexdigest()[:24]
+
+
+def _clip_path(url):
+    return os.path.join(CLIP_CACHE_DIR, _clip_key(url) + ".mp4")
+
+
+def _clip_evict():
+    try:
+        total = 0
+        files = []
+        for name in os.listdir(CLIP_CACHE_DIR):
+            p = os.path.join(CLIP_CACHE_DIR, name)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            files.append((st.st_mtime, p, st.st_size))
+            total += st.st_size
+        for _mt, p, sz in sorted(files):
+            if total <= CLIP_CACHE_CAP:
+                break
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+            total -= sz
+    except OSError:
+        pass
+
+
+def _clip_download(url):
+    """Download one clip fully (<= 5 MB) into the cache. Runs in a
+    background thread; never blocks serving. Returns True on success."""
+    try:
+        path = _clip_path(url)
+        if os.path.exists(path):
+            return True
+        with _CLIP_WARMING_LOCK:
+            if url in _CLIP_WARMING:
+                return False
+            _CLIP_WARMING.add(url)
+        try:
+            os.makedirs(CLIP_CACHE_DIR, exist_ok=True)
+            req = urllib.request.Request(url, headers={
+                "User-Agent": ("Mozilla/5.0 (Linux; Android 13) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) "
+                               "Chrome/120.0 Mobile Safari/537.36")})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                tmp = path + ".tmp"
+                size = 0
+                with open(tmp, "wb") as f:
+                    while True:
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > CLIP_CACHE_MAX_FILE:
+                            raise ValueError("clip too big")
+                        f.write(chunk)
+            os.rename(tmp, path)
+            _clip_evict()
+            return True
+        finally:
+            with _CLIP_WARMING_LOCK:
+                _CLIP_WARMING.discard(url)
+    except Exception:
+        return False
+
+
+def _tik_prewarm_from_feed(body):
+    """Background-fetch the top 3 sd clips of a /api/proxy feed
+    JSON into the clip cache, so tapping a video starts from proxy
+    disk instead of paying the upstream fetch first."""
+    try:
+        text = body.decode("utf-8", "ignore") \
+            if isinstance(body, bytes) else body
+        urls = []
+        for m in _SD_RE.finditer(text):
+            u = m.group(1)
+            if u not in urls:
+                urls.append(u)
+            if len(urls) >= 3:
+                break
+        if not urls:
+            return
+
+        def _run():
+            for u in urls:
+                _clip_download(u)
+        threading.Thread(target=_run, daemon=True,
+                         name="xf-clip-warm").start()
+    except Exception:
+        pass
+
+
+# v3.24 (relay round): WebP variants of posters/thumbnails.
+# Measured: 39 KB jpg -> 17.5 KB webp q70 (2.2x), 124 KB jpg ->
+# 49 KB webp q70 (2.5x). Conversion runs in a background thread
+# (never blocks serving); the variant is served only once cached.
+WEBP_CACHE_DIR = os.environ.get("WEBP_CACHE_DIR", "/tmp/webp-cache")
+WEBP_CACHE_CAP = 100 * 1024 * 1024
+_WEBP_CONVERTING = set()
+_WEBP_CONVERTING_LOCK = threading.Lock()
+
+
+def _webp_key(host, target):
+    return hashlib.sha1((host + target).encode("utf-8")).hexdigest()[:24]
+
+
+def _webp_path(host, target):
+    return os.path.join(WEBP_CACHE_DIR, _webp_key(host, target) + ".webp")
+
+
+def _webp_convert_async(host, target, orig_body, ctype):
+    """Convert one JPEG/PNG to WebP q70 in the background. No-op if
+    ffmpeg is missing, the variant exists, or a conversion is
+    already running for this URL."""
+    try:
+        if not hls_mod.ffmpeg_available():
+            return
+        if ctype.split(";")[0].strip() not in ("image/jpeg", "image/png"):
+            return
+        if len(orig_body) > 512 * 1024:
+            return
+        key = (host, target)
+        with _WEBP_CONVERTING_LOCK:
+            if key in _WEBP_CONVERTING:
+                return
+            _WEBP_CONVERTING.add(key)
+
+        def _run():
+            try:
+                path = _webp_path(host, target)
+                if os.path.exists(path):
+                    return
+                os.makedirs(WEBP_CACHE_DIR, exist_ok=True)
+                tmp = path + ".tmp"
+                proc = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                     "-nostdin", "-y", "-i", "pipe:0",
+                     "-c:v", "libwebp", "-quality", "70",
+                     "-f", "webp", tmp],
+                    input=orig_body, capture_output=True, timeout=20)
+                if proc.returncode == 0 and os.path.exists(tmp) \
+                        and os.path.getsize(tmp) > 0:
+                    os.rename(tmp, path)
+                    try:
+                        total = 0
+                        files = []
+                        for name in os.listdir(WEBP_CACHE_DIR):
+                            p = os.path.join(WEBP_CACHE_DIR, name)
+                            st = os.stat(p)
+                            files.append((st.st_mtime, p, st.st_size))
+                            total += st.st_size
+                        for _mt, p, sz in sorted(files):
+                            if total <= WEBP_CACHE_CAP:
+                                break
+                            try:
+                                os.unlink(p)
+                            except OSError:
+                                pass
+                            total -= sz
+                    except OSError:
+                        pass
+                elif os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+            finally:
+                with _WEBP_CONVERTING_LOCK:
+                    _WEBP_CONVERTING.discard(key)
+        threading.Thread(target=_run, daemon=True,
+                         name="xf-webp").start()
+    except Exception:
+        pass
 
 
 def fetch_stream(url, headers, timeout=30):
@@ -1105,6 +1306,45 @@ class Handler(BaseHTTPRequestHandler):
             # poster/avatar, so send neither header for these hosts.
             headers.pop("Origin", None)
             headers.pop("Referer", None)
+        # v3.24 (relay round): serve a cached WebP variant when the
+        # client accepts it — 2.2-2.5x smaller than the JPEG/PNG
+        # (39 KB -> 17.5 KB, 124 KB -> 49 KB at q70, measured).
+        _accept = self.headers.get("Accept") or ""
+        if self.command == "GET" and "image/webp" in _accept \
+                and not self.headers.get("Range"):
+            _wp = _webp_path(host, target)
+            try:
+                if os.path.exists(_wp):
+                    with open(_wp, "rb") as f:
+                        _wb = f.read()
+                    _etag = '"%s"' % _webp_key(host, target)
+                    if (self.headers.get("If-None-Match")
+                            or "").strip() == _etag:
+                        self.send_response(304)
+                        self.send_header("ETag", _etag)
+                        self.send_header(
+                            "Cache-Control", "public, max-age=86400")
+                        self.send_header("X-Proxy-Version",
+                                         PROXY_VERSION)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/webp")
+                    self.send_header("Content-Length", str(len(_wb)))
+                    self.send_header("Cache-Control",
+                                     "public, max-age=86400")
+                    self.send_header("ETag", _etag)
+                    self.send_header("Last-Modified", time.strftime(
+                        "%a, %d %b %Y %H:%M:%S GMT",
+                        time.gmtime(os.path.getmtime(_wp))))
+                    self.send_header("X-Proxy-Version", PROXY_VERSION)
+                    self.send_header("X-Proxy-Cache", "HIT")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(_wb)
+                    return
+            except Exception:
+                pass
         # v3.24: server-side RAM cache for small public images
         # (see _MEDIA_CACHE). The phone re-downloaded every poster
         # on every switch; the client header below fixes repeats,
@@ -1143,6 +1383,11 @@ class Handler(BaseHTTPRequestHandler):
         if _media_key is not None and status == 200 and _is_img \
                 and len(body) <= 512 * 1024:
             _media_cache_put(_media_key, status, ctype, body)
+        if status == 200 and _is_img \
+                and not self.headers.get("Range"):
+            # v3.24 (relay round): convert in the background; the
+            # variant is served on the next request (see above).
+            _webp_convert_async(host, target, body, ctype)
         self.send_response(status)
         if ctype:
             self.send_header("Content-Type", ctype)
@@ -1707,6 +1952,58 @@ class Handler(BaseHTTPRequestHandler):
                 _cache_put(cache_key, status, resp_headers, body, cache_ttl)
         self._send_proxied(status, resp_headers, body)
 
+    def _serve_clip_cache(self, target):
+        """Serve a /tikm Range request from the pre-warmed clip
+        cache. Returns True if served, False to fall through to
+        upstream. Only when the whole requested range is inside
+        the cached file (files are immutable per URL)."""
+        try:
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(target).query)
+            raw = (q.get("url") or [""])[0]
+            if not raw.startswith("https://media.redgifs.com/"):
+                return False
+            rng = (self.headers.get("Range") or "").strip()
+            m = re.match(r"bytes=(\d+)-(\d*)$", rng)
+            if not m:
+                return False
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else None
+            path = _clip_path(raw)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                return False
+            if start >= size:
+                return False
+            if end is None or end >= size:
+                end = size - 1
+            length = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Content-Range",
+                             "bytes %d-%d/%d" % (start, end, size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("X-Proxy-Version", PROXY_VERSION)
+            self.send_header("X-Clip-Cache", "HIT")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            if self.command == "HEAD":
+                return True
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            return True
+        except Exception:
+            return False
+
     def handle_tik_proxy(self, parsed, raw=b"", content_type=None):
         """v3.17: tik-porn.com as a SECOND site in the same app
         (NO app install — the already-installed v3.17 app reaches
@@ -1747,6 +2044,12 @@ class Handler(BaseHTTPRequestHandler):
         method = self.command
         # Range (video) always streams — never buffered in memory.
         if self.headers.get("Range"):
+            # v3.24 (relay round): serve a pre-warmed clip from disk
+            # when the whole requested range is cached.
+            if host == "media.tik-porn.com" \
+                    and "/api/video" in target:
+                if self._serve_clip_cache(target):
+                    return
             headers = {"User-Agent": self.client_ua()}
             for name in ("Accept", "Accept-Language", "If-Range"):
                 value = self.headers.get(name)
@@ -1817,6 +2120,9 @@ class Handler(BaseHTTPRequestHandler):
                 hit = _cache_get(cache_key)
                 if hit is not None:
                     _status, _hdrs, _body, _at, _ttl = hit
+                    if rest.startswith("/api/proxy"):
+                        # v3.24 (relay round): pre-warm top clips.
+                        _tik_prewarm_from_feed(_body)
                     self._send_proxied(_status, _hdrs, _body,
                                        cache_hit=True)
                     return
@@ -1847,6 +2153,9 @@ class Handler(BaseHTTPRequestHandler):
             body = _inject_switch_pill(body, "tik")
         if cache_key is not None and status == 200:
             _cache_put(cache_key, status, resp_headers, body, cache_ttl)
+        if rest.startswith("/api/proxy") and status == 200:
+            # v3.24 (relay round): pre-warm top clips.
+            _tik_prewarm_from_feed(body)
         self._send_proxied(status, resp_headers, body)
 
     def handle_red_proxy(self, parsed, raw=b"", content_type=None):

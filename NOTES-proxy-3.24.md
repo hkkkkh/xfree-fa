@@ -108,3 +108,86 @@ What dominates a switch + first play on a 660 KB/s line:
   with Range -> 206, with Referer -> 200. Players fetch BYTERANGE,
   so playback is unaffected (proved: first .m4s Range 206, 122 KB).
 - Red for-you 401 is by API design (temp tokens cannot use it).
+
+## Relay round (2026-11-29 ~01:00, folded into 3.24 — same version)
+Both AIs answered the speed text. Answers to ChatGPT's 3 questions (record):
+(1) player is the app's WebView + injected hls.js 1.5.13 light (native
+HLS if supported) — NOT ExoPlayer/Media3; (2) yes, ONE proxy domain,
+three path prefixes (/ , /tik/, /red/); (3) the user sees ALL THREE:
+first frame late, switching slow, buffering during playback.
+
+### Implemented (genuinely new)
+1. **hls.js start policy** (`proxy/hls.py` LITE_PLAYER_JS): was
+   `{maxBufferLength:30, retries}` only; now
+   `{startLevel:0, autoStartLoad:true, capLevelToPlayerSize:true,
+   maxBufferLength:12, maxMaxBufferLength:20, retries}`. Master
+   playlist verified ascending 240/360/480 (BANDWIDTH 464k/814k/
+   1296k), so startLevel 0 = 240p; hls.js ABR steps up/down from
+   there (360p after buffer stabilises, 480p only if measured
+   capacity allows).
+2. **Tik clip pre-warm** (`proxy/app.py`): when a tik feed is served
+   (HIT or fresh), a background thread downloads the top 3 sd clips
+   fully (<= 5 MB each) into /tmp/clip-cache (200 MB LRU cap).
+   /tikm Range requests serve from disk when the whole requested
+   range is cached (`X-Clip-Cache: HIT`, correct Content-Range);
+   anything else falls through to upstream. Raw media.redgifs.com
+   URLs only (rewritten /g/ URLs 403 — 3.22 rule respected).
+   Local proof: 3 clips cached (0.59/1.01/1.36 MB), Range 0-1 MB
+   served from disk, Content-Range bytes 0-1048575/1362610.
+3. **Posters -> WebP q70** (`proxy/app.py`, `handle_host_relay`):
+   measured 39 KB jpg -> 17.5 KB webp (2.2x), 124 KB jpg -> 49 KB
+   webp (2.5x). Conversion runs in a background thread (never blocks
+   serving); the variant is served only once cached, with ETag +
+   Last-Modified + `Cache-Control: public, max-age=86400`, and 304
+   on If-None-Match. Clients without `image/webp` in Accept still
+   get the original. Local proof: 2nd fetch webp 17.5 KB, 3rd with
+   If-None-Match -> 304, non-webp client -> jpeg. (Bug found in
+   testing: ffmpeg cannot infer the format from a `.tmp` output
+   name — added explicit `-f webp`.)
+
+### Measured (not built)
+4. **Connection occupancy** (Playwright, throttled 660 KB/s + 150 ms
+   RTT): fetch /tik/ took 334 ms idle vs 465 ms while an xfree video
+   played (readyState 4, t=2.71 s). The +131 ms is the shared
+   660 KB/s line, not connection exhaustion: Chrome has 5 other
+   connections free, and the pool never queues (MAX_PER_HOST = 6,
+   ephemeral connection when busy). NO semaphore added.
+5. **IDR keyframes** (local ffmpeg, hls.py command shape): every
+   segment's first frame is key_frame=1 (4 s and 6 s variants).
+   Aligned GOP confirmed, not assumed.
+6. **TTFF T1 (switch tap) -> T9 (first frame), Playwright, throttled
+   660 KB/s + 150 ms RTT, live 3.24 BEFORE the relay amendments**
+   (so these are the baseline to beat after deploy):
+   tik cold 5.9 s / warm 4.7 s; red cold 6.7 s / warm 6.1 s (blob:
+   HLS); xfree cold 11.2 s / warm 10.6 s (includes homepage load +
+   thumbnail click; warm figure polluted by autoplay during the
+   1.5 s post-click wait — first frame likely earlier). Targets
+   (warm <1.5 s, cold <3 s, cached switch <1 s) are NOT met: the
+   video's first MB alone needs ~1.5 s of transfer on this line,
+   plus ~1 s of sequential round trips. Post-deploy re-run will
+   measure the relay items' effect (clip pre-warm + webp + auth
+   cache). Notable non-blockers seen: one tik poster 403 (a
+   proxy-rewritten URL fed into /tik/api/img — same class as 3.22,
+   one poster only), red /v2/feeds/modules 401 on every load
+   (re-check after the X-Session-Id forward is live; may be a
+   user-token requirement like for-you), ad/tracker aborts.
+7. **Transcode short clips — verdict: NO.** Criteria applied:
+   tik sd clip 1.36 MB @ ~1 Mbps, 11 s; line 5.3 Mbps (bitrate does
+   NOT exceed the line); TTFF dominated by TTFB + sequential round
+   trips, not clip bytes; repeat plays are now covered by the clip
+   disk cache (item 2) with no quality loss. A 360p transcode would
+   save only ~1.5x bytes, 240p ~2.7x at visible quality loss with
+   NO ABR upgrade path in the sites' own players.
+8. **Segment length 6-8 s — verdict: KEEP 4 s.** Local test, 11 s
+   clip: 4 s -> 3 segments, 477 KB; 6 s -> 2 segments, 481 KB
+   (same bytes). First segment ready ~0.5 s later with 6 s GOP,
+   ABR switching coarser, request-count saving (85 -> 57 over a
+   337 s video) is backgrounded/pipelined by hls.js, not on the
+   TTFF path.
+
+### NOT done (already done or useless)
+- faststart MP4 (since 3.19); 240p default start (already lowest);
+  Caddy/HTTP2 front layer (Railway edge already terminates TLS +
+  HTTP/2); MTU/MSS clamp (no access on managed host); gzip-9
+  precompression of statics (upstream gzip already forwarded);
+  server-region move (needs the user's VPN exit location, unknown).
